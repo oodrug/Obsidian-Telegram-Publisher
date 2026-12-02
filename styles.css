@@ -1,0 +1,11 @@
+.telegram-publisher-button {
+  flex: 0 0 auto;
+}
+
+.telegram-publisher-help {
+  max-width: 56em;
+}
+
+.telegram-publisher-help + .setting-item textarea {
+  min-height: 5em;
+}
