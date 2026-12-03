@@ -3,8 +3,10 @@ import {
 	PluginSettingTab,
 	Setting,
 	Modal,
-	Notice,
+	Menu,
+	Editor,
 	MarkdownView,
+	Notice,
 	TFile,
 	requestUrl,
 } from 'obsidian';
@@ -40,6 +42,22 @@ export default class TelegramPublisherPlugin extends Plugin {
 
 		this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.refreshButton()));
 		this.registerEvent(this.app.workspace.on('layout-change', () => this.refreshButton()));
+		this.registerEvent(this.app.workspace.on('editor-menu', (menu: Menu, editor: Editor, info) => {
+			const selection = editor.getSelection();
+			const filePath = info.file?.path;
+			if (!selection.trim() || !filePath) return;
+			menu.addItem((item) => item
+				.setTitle('Отправить выделение в Telegram')
+				.setIcon('send')
+				.onClick(() => void this.sendCurrentNote(selection, filePath)));
+		}));
+		this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
+			if (!(file instanceof TFile) || !isImageFile(file)) return;
+			menu.addItem((item) => item
+				.setTitle('Отправить изображение в Telegram')
+				.setIcon('image')
+				.onClick(() => void this.sendImageFile(file)));
+		}));
 		this.refreshButton();
 		// Run in the background so network latency never blocks plugin startup.
 		window.setTimeout(() => void this.checkAndUpdate(true), 1500);
@@ -132,7 +150,7 @@ export default class TelegramPublisherPlugin extends Plugin {
 		});
 	}
 
-	private async sendCurrentNote(): Promise<void> {
+	private async sendCurrentNote(textOverride?: string, sourcePath?: string): Promise<void> {
 		const token = this.settings.botToken.trim();
 		const channels = this.settings.channels.map(parseChannel).filter((entry) => entry.target);
 		if (!token || channels.length === 0) {
@@ -140,7 +158,7 @@ export default class TelegramPublisherPlugin extends Plugin {
 			return;
 		}
 
-		const file = this.app.workspace.getActiveFile();
+		const file = sourcePath ? this.app.vault.getAbstractFileByPath(sourcePath) : this.app.workspace.getActiveFile();
 		if (!(file instanceof TFile) || file.extension !== 'md') {
 			new Notice('Откройте Markdown-заметку для отправки.');
 			return;
@@ -150,13 +168,14 @@ export default class TelegramPublisherPlugin extends Plugin {
 		if (!selected) return;
 
 		try {
-			const noteText = await this.app.vault.cachedRead(file);
+			const noteText = textOverride ?? await this.app.vault.cachedRead(file);
+			const imageLinks = extractImageLinks(noteText);
 			const plainNote = stripMarkdown(noteText);
 			const plainCaption = stripMarkdown(this.settings.caption.trim());
 			const fullText = plainCaption
 				? `${plainCaption}\n\n${plainNote}`
 				: plainNote;
-			if (!fullText.trim()) {
+			if (!fullText.trim() && imageLinks.length === 0) {
 				new Notice('Заметка пустая — нечего отправлять.');
 				return;
 			}
@@ -165,12 +184,75 @@ export default class TelegramPublisherPlugin extends Plugin {
 			const messageThreadId = topicMatch ? Number(topicMatch[2]) : undefined;
 			const chunks = splitTelegramText(fullText, CHUNK_TARGET);
 			for (const chunk of chunks) await this.sendMessage(token, chatId, chunk, messageThreadId);
+			for (const imageLink of imageLinks) {
+				const imageFile = this.app.metadataCache.getFirstLinkpathDest(imageLink, file.path);
+				if (!imageFile || !isImageFile(imageFile)) {
+					console.warn('[Telegram Publisher] Image attachment not found or unsupported:', imageLink);
+					continue;
+				}
+				await this.sendPhoto(token, chatId, imageFile, messageThreadId);
+			}
 			new Notice(chunks.length === 1
 				? `Заметка отправлена в ${selected.label}.`
 				: `Заметка отправлена в ${selected.label} (${chunks.length} сообщений).`);
 		} catch (error) {
 			console.error('[Telegram Publisher] Send failed:', error);
 			new Notice(error instanceof Error ? error.message : 'Не удалось отправить заметку в Telegram.');
+		}
+	}
+
+	private async sendImageFile(file: TFile): Promise<void> {
+		const token = this.settings.botToken.trim();
+		const channels = this.settings.channels.map(parseChannel).filter((entry) => entry.target);
+		if (!token || channels.length === 0) {
+			new Notice('Заполните токен бота и добавьте канал в настройках.');
+			return;
+		}
+		const selected = channels.length === 1 ? channels[0] : await chooseChannel(this.app, channels);
+		if (!selected) return;
+		try {
+			const topicMatch = selected.target.match(/^(-?\d+)_([0-9]+)$/);
+			await this.sendPhoto(token, topicMatch ? topicMatch[1] : selected.target, file, topicMatch ? Number(topicMatch[2]) : undefined);
+			new Notice(`Изображение отправлено в ${selected.label}.`);
+		} catch (error) {
+			console.error('[Telegram Publisher] Image send failed:', error);
+			new Notice(error instanceof Error ? error.message : 'Не удалось отправить изображение в Telegram.');
+		}
+	}
+
+	private async sendPhoto(token: string, channel: string, file: TFile, messageThreadId?: number): Promise<void> {
+		const maxBytes = 10 * 1024 * 1024;
+		if (file.stat.size > maxBytes) throw new Error(`Изображение «${file.name}» превышает лимит 10 МБ для отправки.`);
+		const bytes = await this.app.vault.adapter.readBinary(file.path);
+		const boundary = `----ObsidianTelegram${Date.now().toString(16)}`;
+		const fields: Array<[string, string]> = [['chat_id', channel]];
+		if (messageThreadId !== undefined) fields.push(['message_thread_id', String(messageThreadId)]);
+		const encoder = new TextEncoder();
+		const parts: Uint8Array[] = [];
+		for (const [name, value] of fields) {
+			parts.push(encoder.encode(`--${boundary}\\r\\nContent-Disposition: form-data; name="${name}"\\r\\n\\r\\n${value}\\r\\n`));
+		}
+		const mime = imageMime(file.extension);
+		parts.push(encoder.encode(`--${boundary}\\r\\nContent-Disposition: form-data; name="photo"; filename="${file.name.replace(/[\\r\\n\\"]/g, '_')}"\\r\\nContent-Type: ${mime}\\r\\n\\r\\n`));
+		parts.push(new Uint8Array(bytes));
+		parts.push(encoder.encode(`\\r\\n--${boundary}--\\r\\n`));
+		const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
+		const body = new Uint8Array(total);
+		let offset = 0;
+		for (const part of parts) { body.set(part, offset); offset += part.byteLength; }
+
+		const response = await requestUrl({
+			url: `https://api.telegram.org/bot${token}/sendPhoto`,
+			method: 'POST',
+			contentType: `multipart/form-data; boundary=${boundary}`,
+			body: body.buffer,
+			throw: false,
+		});
+		const result = response.json as { ok?: boolean; description?: string; error_code?: number };
+		if (response.status < 200 || response.status >= 300 || !result.ok) {
+			console.error('[Telegram Publisher] Telegram photo API error:', response.status, result.error_code, result.description);
+			if (response.status === 403) throw new Error('Боту запрещено отправлять изображения в этот канал/тему.');
+			throw new Error(`Telegram не принял изображение: ${result.description ?? `HTTP ${response.status}`}`);
 		}
 	}
 
@@ -208,6 +290,31 @@ export default class TelegramPublisherPlugin extends Plugin {
 }
 
 interface ChannelEntry { label: string; target: string; }
+
+function isImageFile(file: TFile): boolean {
+	return ['png', 'jpg', 'jpeg'].includes(file.extension.toLowerCase());
+}
+
+function imageMime(extension: string): string {
+	const ext = extension.toLowerCase();
+	if (ext === 'jpg') return 'image/jpeg';
+	if (ext === 'svg') return 'image/svg+xml';
+	return `image/${ext}`;
+}
+
+function extractImageLinks(markdown: string): string[] {
+	const links: string[] = [];
+	const patterns = [/!\[\[([^\]]+)\]\]/g, /!\[[^\]]*\]\(([^)]+)\)/g];
+	for (const pattern of patterns) {
+		for (const match of markdown.matchAll(pattern)) {
+			let target = match[1].split('|')[0].trim();
+			if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1);
+			target = target.split(/\s+['"]/)[0];
+			if (target && !/^https?:\/\//i.test(target) && !links.includes(target)) links.push(target);
+		}
+	}
+	return links;
+}
 
 function compareVersions(left: string, right: string): number {
 	const parse = (version: string) => version.split('.').map((part) => Number.parseInt(part, 10) || 0);
@@ -249,6 +356,7 @@ function chooseChannel(app: TelegramPublisherPlugin['app'], channels: ChannelEnt
 
 function stripMarkdown(markdown: string): string {
 	return markdown
+		.replace(/!\[\[[^\]]+\]\]/g, '')
 		// Keep code content while removing fenced-code markers.
 		.replace(/^[\t ]*```[^\n]*\n?/gm, '')
 		.replace(/^[\t ]*~~~[^\n]*\n?/gm, '')

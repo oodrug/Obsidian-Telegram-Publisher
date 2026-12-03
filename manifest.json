@@ -1,7 +1,7 @@
 {
   "id": "telegram-publisher",
   "name": "Telegram Publisher",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "minAppVersion": "1.5.0",
   "description": "Отправляет текущую заметку в Telegram-канал вручную.",
   "author": "oodrug",
