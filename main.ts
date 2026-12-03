@@ -105,7 +105,12 @@ export default class TelegramPublisherPlugin extends Plugin {
 			if (!urls.has('main.js') || !urls.has('manifest.json')) {
 				throw new Error('В GitHub Release отсутствуют main.js или manifest.json.');
 			}
-			const directory = `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+			// manifest.dir is the actual vault-relative plugin directory; it also
+			// handles custom config/plugin locations and avoids assuming the folder name.
+			const directory = this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+			if (!(await this.app.vault.adapter.exists(directory))) {
+				await this.app.vault.adapter.mkdir(directory);
+			}
 			for (const filename of updateFiles) {
 				const url = urls.get(filename);
 				if (!url) {
